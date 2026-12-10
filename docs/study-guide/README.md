@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](sglang-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](sglang-study-guide-zh-CN.epub)
+
 # SGLang 深度技术指南：原理博客、核心源码导读与术语表
 
 > 基于 SGLang 源码仓库（commit `7b45c74`）编写，面向具备后端或系统开发经验的工程师，用通俗中文拆解大语言模型推理引擎的底层架构与核心代码。
