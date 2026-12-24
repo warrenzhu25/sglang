@@ -102,38 +102,48 @@ for (index, hash) in hashes[..known_prefix_len].iter().enumerate().rev() {
 
 ---
 
-## 第四章：v2 终极加固——3 个极其优雅的四两拨千斤设计
+## 第四章：多轮三方红队深水对抗——从 v2 一路锤炼到 v5 的 3:0 全票通过
 
-针对红队的 3 记重拳，我们在 [memory_backend.rs](file:///usr/local/google/home/warrenzhu/github/sglang/sgl-router/sgl-kv-indexer/src/memory_backend.rs) 里打出了 3 套极其干净的解法：
+你以为 v2 修完就万事大吉了？恰恰相反——接下来我们对 v2、v3、v4 连续发起的**多轮三方红队对抗（Claude Opus 5.5 + Gemini 4 Neon + GPT-6.3 Astra）**，把隐藏在生产高并发、极端数据倾斜和长上下文下的 4 个深水炸弹全部挖了出来，每一轮都是一次教科书级的系统设计演进：
 
-### 1. 用 `invalidation_generation` 彻底消灭“幽灵前缀”（数学级严密！）
-给每个 `WorkerRecord` 加一个单调递增的 64 位计数器 **`invalidation_generation`**，**仅在发生破坏性或元数据变更时递增**：
-- `REVOKE` 淘汰块；
-- `CLEAR_ALL_AT_TIER` 清空层；
-- `REPORT` 覆盖已有块且缩小了组件掩码（局部淘汰）；
-- `address` 或 `WorkerCacheSpec` 发生变化。
+### 第 2 轮红队抓出的 3 个深水隐患（v2 → v3）
+1. **高淘汰负载下粗粒度 `invalidation_generation` 导致“误冻结”（Claude 抓出，最具生产杀伤力）**
+   - v2 里只要一个 Worker 发生**任意一次 `REVOKE`**，就把它的整机 `invalidation_generation + 1`。
+   - 但在真实生产环境中，满载的 GPU Worker 每秒都在做 LRU 淘汰（淘汰的是**其他请求的无关块**）。如果请求 A 正在分块扫描它的长前缀，刚扫完 chunk 0，该 Worker 淘汰了请求 B 的一个块，v2 就会把请求 A 在该 Worker 上直接冻结在 chunk 0——**写不饿死了，但高淘汰负载下长上下文的 KV Cache 命中率被误伤！**
+   - **解法**：把**整机级失效**（`CLEAR_ALL_AT_TIER`、`address`/`spec` 变更）和**单块级淘汰**（`REVOKE`、组件掩码缩减）彻底拆分！每个 Worker 维护一个有界淘汰环形日志 `recent_revokes: VecDeque<i64>`（上限 256 条）+ 单调递增的 `revoke_seq`，**只有当被淘汰的 hash 确实落在“本请求已经扫过的前缀”里（或环形缓冲溢出）时才冻结**；无关块的 LRU 淘汰和组件掩码增长完全不误伤！
+2. **静态 chunk 预算被非候选 Worker 击穿（GPT 抓出）**
+   - v2 用 `8192 / candidates.len()` 静态估算 chunk 大小。但如果 block 0 只有 1 个慢路径候选，而后面某些块挂了 10,000 个无关 Worker 的 placement，`scan_prefix_chunk` 仍然会遍历完每块的全部 placement，单次持锁时间重新爆表。
+   - **解法（v4 升级为动态计费）**：放弃拍脑袋估算，在扫描循环里**按块实时累计实际访问量** `work_in_chunk += block.placements.len() + candidates.len()`，达到 8,192 预算或 128 块上限立即释放读锁并让出（保证每次至少推进 1 块，绝不饿死）。
+3. **反向快路径的“反向倾斜”与 `HashSet::retain` 陷阱（GPT + Claude 抓出）**
+   - v2 改成 `unresolved.retain(...)` 虽然修了一种倾斜，但 Rust 的 `HashSet::retain` 复杂度是 **$O(\text{capacity})$ 而不是 $O(\text{len})$**！如果在尾部结算完几千台 Worker 后还剩 1 台未结算，每块都会反复扫完整张空哈希表；而且这属于独立优化，容易造成 scope creep。
+   - **解法**：把反向快路径还原为与 `main` 完全一致，保持 PR 高度聚焦、零副作用。
 
-扫描时的规则简单到极致：
-- Setup 阶段记下每个候选 Worker 的 `expected_generation`；
-- 之后每个 chunk 拿到读锁时，花 $O(\text{候选数})$ 检查它的 `invalidation_generation` 是否变了——**一旦变了，立刻把该候选标记 `frozen = true`，把它定格在上一个 chunk 的安全前缀边界**！
-- **为什么这在数学上保证零幽灵前缀？** 因为只要某个 Worker 的 `invalidation_generation` 没变，期间它最多只发生过单调递增的 `REPORT` 新增块（早期 chunk 读到的块 100% 依然健在，且 `address`/`spec` 100% 没变）——所以最终拼出来的前缀**一定在最后一个 chunk 的时间点真实完整存在过**！
+### 第 3 轮红队抓出的 2 个隐蔽边界（v3 → v4）
+1. **`CLEAR_ALL_AT_TIER` 漏设整机失效 + 测试本身“不可能失败”（Claude + GPT 同时抓出）**
+   - 如果 Worker 在中途执行 `CLEAR_ALL_AT_TIER` 后紧接着重新 `REPORT` 了后半段 `hashes[chunk0..]`，不递增全局 `invalidation_generation` 就会拼出幽灵前缀；而如果测试里只做 `CLEAR` 不重新 `REPORT` 后半段，哪怕冻结逻辑坏了测试也会假绿。
+   - **解法**：`CLEAR_ALL_AT_TIER` 显式从 `State::next_invalidation_generation`（全局单调计数器，同时彻底消灭 Worker 重建时的 ABA 冲突）分配新 generation；测试改为 `CLEAR + 重报后半段` 的真对抗用例。
+2. **SWA 滑动窗口的组件掩码缩减复用精准淘汰日志（Claude 抓出）**
+   - 混合注意力/SWA Worker 会频繁在无关旧块上缩减 SWA 组件位；如果走整机 generation，同样会误冻结。将其并入 `recent_revokes` 后，只有缩减到“本请求已扫前缀”的块才会冻结。
 
-### 2. 三行代码把倾斜快路径提速 128 倍 + 按工作量预算动态算 Chunk 大小
-- **修复倾斜快路径**：把外层遍历 `block.prefix_complete_workers` 改成 **`unresolved.retain(|&w| !block.prefix_complete_workers.contains(w))`**！上面那个 127 台长链 + 1 台短链的场景，第 1 步 `unresolved` 就从 128 缩到 1，剩下 16,383 步每步只做 **1 次** `contains` 查表，直接提速 **128 倍**！
-- **按工作量预算动态定 Chunk**：`chunk_blocks = (8192 / candidates.len().max(1)).clamp(1, 128)`。不管是 64 台 Worker 还是 1,024 台 Worker，每次持锁扫描的 placement 访问量恒定在 ~8,192 次以内（**亚毫秒级持锁**），而且 chunk 0 直接复用 setup 读锁，短查询（≤128 块）全程只需拿 **1 次锁**！
+### 第 4 轮红队三方 100% 共同指向的最后一个炸弹（v4 → v5）
+- 在 v4 里，遇到任何无关 `REVOKE` 时，我们为了零大内存分配，选择扫一遍 `&hashes[..next_idx]` 来检查是否相交，并把 `next_idx` 计入 `work_in_chunk`。
+- **Claude Opus 5.5、Gemini 4 Neon、GPT-6.3 Astra 三方不约而同抓出了同一个致命退化**：一旦 `next_idx >= 8,192` 且每个 chunk 间都有 1 个无关 `REVOKE`，`work_in_chunk += next_idx` 会瞬间打满预算，导致后续每拿一次锁只能推进 **1 块**，整条长请求退化成 **$O(N^2)$**！
+- **v5 终极解法（优雅且严格线性）**：
+  - 在释放读锁**之后**（锁外！），把刚扫完的 chunk 增量插入有界集合 `scanned_hashes: HashSet<i64>`（上限 `MAX_TRACKED_SCANNED_HASHES = 16,384`，短查询 ≤1 个 chunk 零分配、零开销；超过 16,384 块则标记 `scanned_overflowed = true`，仅在真发生淘汰时保守冻结）。
+  - 这样在读锁内部，淘汰校验严格降为 **$O(\text{missed} \le 256)$**，彻底消灭 $O(N^2)$，并补上 `> 8,192` 块、每次让出都注入真实无关淘汰的确定性线性进度回归测试！
+  - 同时 `revoke_one` 改为返回 `bool`，只记录真实移除的 placement，避免无效 `REVOKE` 浪费环形日志容量。
 
-### 3. 写一个 100% 确定性的“单次 `poll` 挂起 + 防幽灵冻结”回归测试
-彻底扔掉 `timeout(2s)` 安慰剂！在单线程 `#[tokio::test]` 里直接手动对 `match_external_kv_prefix` 的 Future 调用 **1 次 `.poll(&mut cx)`**：
-1. 断言它返回 **`Poll::Pending`**（证明扫描完 chunk 0 后确实主动让出，**在老代码 `main` 上这一行必红失败**！）；
-2. 在扫描 Future 悬停半空期间，**同步 `.await` 执行一次 `apply`**：把 `w0` 的 chunk 0 全量 `REVOKE` 掉、再 `REPORT` 上 chunk 1~2；
-3. 恢复扫描直到结束，断言：**未受影响的 `w1` 依然精确匹配全链，而中途被淘汰重写的 `w0` 被安全冻结在 `chunk0`，绝不拼出幽灵全链前缀**！
-
-全套 **137/137 测试（90 单元 + 4 二进制 + 10 gRPC 契约 + 4 KVCM + 29 内存集成）** + **`cargo clippy --all-targets -D warnings`** 全部零警告绿灯通过！
+### 第 5 轮三方最终仲裁：**3:0 全票 PASS（0 阻断项）**
+- **Claude Opus 5.5 (High)**：`PASS`（逐条核验 7 种幽灵前缀路径，零漏洞）
+- **Gemini 4 Neon (Medium)**：`PASS`（0 阻断项）
+- **GPT-6.3 Astra (High)**：`PASS — Approved for submission`（0 阻断项）
+- 本地全套 **140/140 测试（93 单元 + 4 二进制 + 10 gRPC 契约 + 4 KVCM + 29 内存集成）** + **`cargo clippy --all-targets -- -D warnings`** 全部零警告绿灯通过！
 
 ---
 
 ## 第五章：可复用的工程心得
 
-1. **分块让出（Chunked Yielding）必须伴随一致性边界设计**：把同步大锁拆成分块异步让出很容易，但真正的 Staff 级细节在于想清楚“**两个 chunk 之间发生并发写会破坏什么不变量**”——一个小小的单调 `invalidation_generation` 就能以极低开销保住“绝不虚构幽灵状态”的硬底线。
-2. **用工作量预算（Work Budget）而不是固定条目数来切分时间片**：128 块在 1 台 Worker 上只要几微秒，在 1,024 台 Worker 上却要 6 毫秒；按 `BUDGET / candidates.len()` 动态切块才能在任意集群规模下守住亚毫秒锁持仓。
-3. **测试并发让出不要用 `timeout` 碰运气**：手动 `poll` 一次断言 `Poll::Pending`、在挂起期间插入竞争写、再恢复断言最终不变量，是 Rust 异步并发最硬核、100% 确定性不 flaky 的红绿回归测试写法。
+1. **分块让出（Chunked Yielding）必须伴随精确的一致性边界设计**：把同步大锁拆成分块异步让出很容易，但真正的 Staff 级细节在于同时守住两条底线——既不能拼出“幽灵前缀”（正确性），也不能在生产持续 LRU 淘汰下频繁误冻结（命中率）。用“全局单调整机 generation + 有界单块淘汰环形日志 + 锁外增量有界已扫集合”实现了 $O(\text{missed})$ 的精准判定。
+2. **用动态实际工作量预算（Work Budget）而不是静态块数来切分时间片**：静态估算很容易被后序热点块上的非候选 placement 击穿；按块实时累加 `block.placements.len() + candidates.len()` 才能在任意倾斜场景下守住持锁上界。
+3. **测试并发让出不要用 `timeout` 碰运气**：手动 `poll` 一次断言 `Poll::Pending`、在挂起期间用单次 `poll`（配合 `tokio::task::unconstrained` 绕开单任务 coop 计数）断言竞争写立刻 `Poll::Ready(Ok(_))`、再恢复断言最终不变量，是 Rust 异步并发最硬核、100% 确定性不 flaky 的回归测试写法。
+4. **对抗式多模型红队是发现隐蔽退化的利器**：从幽灵前缀、误冻结、非候选预算击穿到 `next_idx >= 8192` 下的 $O(N^2)$ 退化，每一轮红队都实打实挡住了会在生产高负载下爆发的深坑。
