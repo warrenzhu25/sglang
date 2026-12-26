@@ -12,13 +12,14 @@
 //! Load is a *gauge*, not a delta: last value wins, no sequence/replay
 //! semantics. Entries older than [`EngineReportedLoadTable::freshness`] are ignored.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock};
 use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::Deserialize;
 
@@ -137,6 +138,14 @@ pub struct EngineReportedSchedulingLoad {
     pub captured_at: Instant,
 }
 
+#[derive(Debug, Default)]
+struct SnapshotData {
+    workers: HashMap<String, EngineReportedWorkerLoad>,
+    /// Least pending prefill work on any one DP rank, for the workers in `workers`.
+    min_rank_pending: HashMap<String, u64>,
+    native_cache_workers: HashMap<String, EngineReportedSchedulingLoad>,
+}
+
 /// Immutable fleet-wide view of engine-reported load, captured once at request ingress.
 ///
 /// Keys are worker URLs used for dispatch. Missing, stale, or rank-incomplete
@@ -144,15 +153,12 @@ pub struct EngineReportedSchedulingLoad {
 #[derive(Debug, Clone, Default)]
 pub struct EngineReportedLoadSnapshot {
     pub version: u64,
-    workers: HashMap<String, EngineReportedWorkerLoad>,
-    /// Least pending prefill work on any one DP rank, for the workers in `workers`.
-    min_rank_pending: HashMap<String, u64>,
-    native_cache_workers: HashMap<String, EngineReportedSchedulingLoad>,
+    data: Arc<SnapshotData>,
 }
 
 impl EngineReportedLoadSnapshot {
     pub fn fresh_load_for_url(&self, worker_url: &str) -> Option<&EngineReportedWorkerLoad> {
-        self.workers.get(worker_url)
+        self.data.workers.get(worker_url)
     }
 
     /// Least pending prefill work on any one DP rank of the worker: queued
@@ -160,10 +166,14 @@ impl EngineReportedLoadSnapshot {
     /// prefill's remainder. Zero means that rank is idle. A snapshot built from
     /// aggregates treats the worker as one rank.
     pub fn fresh_min_rank_pending_for_url(&self, worker_url: &str) -> Option<u64> {
-        self.min_rank_pending.get(worker_url).copied().or_else(|| {
-            self.fresh_load_for_url(worker_url)
-                .map(|load| load.num_waiting_reqs)
-        })
+        self.data
+            .min_rank_pending
+            .get(worker_url)
+            .copied()
+            .or_else(|| {
+                self.fresh_load_for_url(worker_url)
+                    .map(|load| load.num_waiting_reqs)
+            })
     }
 
     /// True when some worker in `fleet_urls` has a fresh queue reading
@@ -187,7 +197,8 @@ impl EngineReportedLoadSnapshot {
         floor: u64,
     ) -> bool {
         fleet_urls.into_iter().any(|url| {
-            self.workers
+            self.data
+                .workers
                 .get(url)
                 .is_some_and(|load| load.num_waiting_reqs < floor)
         })
@@ -198,7 +209,7 @@ impl EngineReportedLoadSnapshot {
         &self,
         worker_url: &str,
     ) -> Option<&EngineReportedSchedulingLoad> {
-        self.native_cache_workers.get(worker_url)
+        self.data.native_cache_workers.get(worker_url)
     }
 
     /// Builds a view from worker data that already passed freshness and rank checks.
@@ -206,9 +217,11 @@ impl EngineReportedLoadSnapshot {
     pub fn from_workers(version: u64, workers: HashMap<String, EngineReportedWorkerLoad>) -> Self {
         Self {
             version,
-            workers,
-            min_rank_pending: HashMap::new(),
-            native_cache_workers: HashMap::new(),
+            data: Arc::new(SnapshotData {
+                workers,
+                min_rank_pending: HashMap::new(),
+                native_cache_workers: HashMap::new(),
+            }),
         }
     }
 
@@ -235,9 +248,11 @@ impl EngineReportedLoadSnapshot {
             .collect();
         Self {
             version,
-            workers: basic,
-            min_rank_pending: HashMap::new(),
-            native_cache_workers: workers,
+            data: Arc::new(SnapshotData {
+                workers: basic,
+                min_rank_pending: HashMap::new(),
+                native_cache_workers: workers,
+            }),
         }
     }
 }
@@ -383,11 +398,45 @@ fn prefill_tokens_per_s(previous: Option<&LoadEntry>, load: &LoadStat) -> Option
     Some(1_000_000.0 * tokens as f64 / busy_us as f64)
 }
 
-type NativeRankObservation = (LoadStat, Option<f64>, bool, Instant);
-type NativeWorkerObservations = HashMap<u32, NativeRankObservation>;
+#[derive(Debug)]
+struct CachedSnapshot {
+    /// Even `seq` value at which this snapshot was built.
+    seq: u64,
+    built_at: Instant,
+    /// Oldest `at` among all required ranks of all included basic workers.
+    /// Checking `now.saturating_duration_since(at) <= freshness` mirrors the
+    /// build-time freshness test directly and avoids `Instant + Duration` overflow.
+    oldest_included_at: Option<Instant>,
+    snapshot: EngineReportedLoadSnapshot,
+}
+
+/// Panic-safe RAII guard that brackets a serialized mutation with an odd->even
+/// `seq` transition so readers never cache a torn scan.
+struct SeqWriteGuard<'a> {
+    seq: &'a AtomicU64,
+}
+
+impl<'a> SeqWriteGuard<'a> {
+    fn enter(seq: &'a AtomicU64) -> Self {
+        // Odd seq signals a mutation in progress. Together with DashMap's
+        // per-shard RwLock release/acquire edges, any reader that observes a
+        // mid-mutation write is guaranteed to observe `seq_after != seq_before`
+        // and skip caching.
+        seq.fetch_add(1, Ordering::AcqRel);
+        Self { seq }
+    }
+}
+
+impl Drop for SeqWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+}
 
 /// Per-`(worker_url, dp_rank)` engine-reported load, written by the load
 /// subscriber pump and captured once at request ingress.
+///
+/// Lock order (never nested with `cache`): `writer -> by_rank -> expected`.
 #[derive(Debug)]
 pub struct EngineReportedLoadTable {
     /// Keyed by worker so the per-request decode path ([`Self::rank_loads`])
@@ -398,7 +447,16 @@ pub struct EngineReportedLoadTable {
     /// aggregate would make a silent rank look idle and attract traffic.
     expected: DashMap<String, BTreeSet<u32>>,
     freshness: Duration,
-    version: AtomicU64,
+    /// Serializes low-frequency writers (`set`, `mark_expected_rank`,
+    /// `forget_worker`) so `seq` odd/even parity accurately reflects whether
+    /// any mutation is in flight.
+    writer: Mutex<()>,
+    /// Even when idle, odd while a mutation is in flight; external snapshot
+    /// `version` is `seq >> 1`.
+    seq: AtomicU64,
+    /// Cached fleet snapshot reused across requests while `seq` is unchanged
+    /// and no included worker has crossed the freshness boundary.
+    cache: RwLock<Option<CachedSnapshot>>,
 }
 
 impl EngineReportedLoadTable {
@@ -407,7 +465,9 @@ impl EngineReportedLoadTable {
             by_rank: DashMap::new(),
             expected: DashMap::new(),
             freshness: DEFAULT_FRESHNESS,
-            version: AtomicU64::new(0),
+            writer: Mutex::new(()),
+            seq: AtomicU64::new(0),
+            cache: RwLock::new(None),
         })
     }
 
@@ -417,12 +477,16 @@ impl EngineReportedLoadTable {
             by_rank: DashMap::new(),
             expected: DashMap::new(),
             freshness,
-            version: AtomicU64::new(0),
+            writer: Mutex::new(()),
+            seq: AtomicU64::new(0),
+            cache: RwLock::new(None),
         })
     }
 
     /// Record the latest load for one `(worker_url, dp_rank)`.
     pub fn set(&self, url: &str, dp_rank: u32, load: LoadStat, at: Instant) {
+        let _writer = self.writer.lock();
+        let _seq = SeqWriteGuard::enter(&self.seq);
         let mut ranks = self.by_rank.entry(url.to_string()).or_default();
         let prefill_tokens_per_s = prefill_tokens_per_s(ranks.get(&dp_rank), &load);
         ranks.insert(
@@ -434,19 +498,22 @@ impl EngineReportedLoadTable {
             },
         );
         drop(ranks);
-        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Mark one advertised scheduler rank as expected to publish load.
     pub fn mark_expected_rank(&self, url: &str, dp_rank: u32) {
+        let _writer = self.writer.lock();
         if self
             .expected
-            .entry(url.to_string())
-            .or_default()
-            .insert(dp_rank)
+            .get(url)
+            .is_some_and(|ranks| ranks.contains(&dp_rank))
         {
-            self.version.fetch_add(1, Ordering::Relaxed);
+            return;
         }
+        let _seq = SeqWriteGuard::enter(&self.seq);
+        let mut ranks = self.expected.entry(url.to_string()).or_default();
+        ranks.insert(dp_rank);
+        drop(ranks);
     }
 
     /// Number of workers expected to publish load.
@@ -454,177 +521,168 @@ impl EngineReportedLoadTable {
         self.expected.len()
     }
 
-    /// Shared accumulation pass behind [`Self::capture_snapshot`]. It sums
-    /// fields across ranks and keeps the oldest snapshot timestamp, but only for workers whose
-    /// every advertised rank is present and fresh**. A missing or stale rank is
-    /// omitted, so the caller falls back to its own load signal. (Summing
-    /// only the fresh ranks would make a worker whose other ranks went silent
-    /// look misleadingly idle and draw *more* traffic.) Callers that never
-    /// registered expected ranks retain the all-known-ranks rule. The oldest
-    /// timestamp represents the freshness of the complete aggregate.
-    /// Also records each such worker's least pending prefill work on any one rank.
-    fn fresh_worker_loads(
-        &self,
-        now: Instant,
-        min_rank_pending: &mut HashMap<String, u64>,
-    ) -> HashMap<String, EngineReportedWorkerLoad> {
-        // url -> rank -> (reported load, fresh, timestamp).
-        let mut observed: HashMap<String, HashMap<u32, (LoadStat, bool, Instant)>> = HashMap::new();
-        for entry in self.by_rank.iter() {
-            let ranks = observed.entry(entry.key().clone()).or_default();
-            for (&rank, le) in entry.value() {
-                let fresh = now.saturating_duration_since(le.at) <= self.freshness;
-                ranks.insert(rank, (le.load.clone(), fresh, le.at));
-            }
-        }
-        let mut expected: HashMap<String, HashSet<u32>> = HashMap::new();
-        for entry in self.expected.iter() {
-            expected
-                .entry(entry.key().clone())
-                .or_default()
-                .extend(entry.value().iter().copied());
-        }
-
-        let workers: HashSet<String> = observed.keys().chain(expected.keys()).cloned().collect();
-        workers
-            .into_iter()
-            .filter_map(|url| {
-                let ranks = observed.get(&url)?;
-                let required: Vec<u32> = match expected.get(&url) {
-                    Some(expected_ranks) => expected_ranks.iter().copied().collect(),
-                    None => ranks.keys().copied().collect(),
-                };
-                let mut num_running_reqs = 0u64;
-                let mut num_waiting_reqs = 0u64;
-                let mut num_tokens = 0u64;
-                let mut max_total_num_tokens = 0u64;
-                let mut min_pending = u64::MAX;
-                let mut oldest_at = None;
-                for rank in required {
-                    let (load, fresh, at) = ranks.get(&rank)?;
-                    if !fresh {
-                        return None;
-                    }
-                    num_running_reqs = num_running_reqs.saturating_add(load.num_running_reqs);
-                    num_waiting_reqs = num_waiting_reqs.saturating_add(load.num_waiting_reqs);
-                    num_tokens = num_tokens.saturating_add(load.num_tokens);
-                    max_total_num_tokens =
-                        max_total_num_tokens.saturating_add(load.max_total_num_tokens);
-                    let uncached = load.native_cache.as_ref();
-                    let uncached = uncached.map_or(0, |n| n.num_waiting_uncached_tokens);
-                    min_pending = min_pending.min(load.num_waiting_reqs.saturating_add(uncached));
-                    oldest_at = Some(oldest_at.map_or(*at, |oldest: Instant| oldest.min(*at)));
-                }
-                oldest_at.map(|captured_at| {
-                    min_rank_pending.insert(url.clone(), min_pending);
-                    (
-                        url,
-                        EngineReportedWorkerLoad {
-                            num_running_reqs,
-                            num_waiting_reqs,
-                            num_tokens,
-                            max_total_num_tokens,
-                            captured_at,
-                        },
-                    )
-                })
-            })
-            .collect()
-    }
-
-    /// Aggregates complete native Cache-Aware monitor data.
+    /// Single-pass accumulation behind [`Self::capture_snapshot`]. It sums
+    /// fields across ranks and keeps the oldest snapshot timestamp, but only for
+    /// workers whose every advertised rank is present and fresh. A missing or
+    /// stale rank is omitted, so the caller falls back to its own load signal.
+    /// (Summing only the fresh ranks would make a worker whose other ranks went
+    /// silent look misleadingly idle and draw *more* traffic.) Callers that
+    /// never registered expected ranks retain the all-known-ranks rule.
     ///
-    /// Every rank must be fresh, capacity-valid, and include the #34608
-    /// extension. Otherwise the worker is omitted from monitor-backed guards.
-    fn fresh_native_cache_worker_loads(
+    /// Simultaneously builds native Cache-Aware monitor data for workers whose
+    /// every required rank is capacity-valid and includes the #34608 extension,
+    /// without cloning intermediate maps or scanning the table twice.
+    fn build_snapshot(
         &self,
         now: Instant,
-    ) -> HashMap<String, EngineReportedSchedulingLoad> {
-        let mut observed: HashMap<String, NativeWorkerObservations> = HashMap::new();
+        version: u64,
+    ) -> (EngineReportedLoadSnapshot, Option<Instant>) {
+        let mut workers = HashMap::new();
+        let mut min_rank_pending = HashMap::new();
+        let mut native_cache_workers = HashMap::new();
+        let mut oldest_included_at: Option<Instant> = None;
+
         for entry in self.by_rank.iter() {
-            let ranks = observed.entry(entry.key().clone()).or_default();
-            for (&rank, le) in entry.value() {
-                let fresh = now.saturating_duration_since(le.at) <= self.freshness;
-                ranks.insert(
-                    rank,
-                    (le.load.clone(), le.prefill_tokens_per_s, fresh, le.at),
-                );
+            let url = entry.key();
+            let ranks = entry.value();
+            if ranks.is_empty() {
+                continue;
             }
-        }
-        let mut expected: HashMap<String, HashSet<u32>> = HashMap::new();
-        for entry in self.expected.iter() {
-            expected
-                .entry(entry.key().clone())
-                .or_default()
-                .extend(entry.value().iter().copied());
-        }
-        let workers: HashSet<String> = observed.keys().chain(expected.keys()).cloned().collect();
-        workers
-            .into_iter()
-            .filter_map(|url| {
-                let ranks = observed.get(&url)?;
-                let required: Vec<u32> = match expected.get(&url) {
-                    Some(expected_ranks) => expected_ranks.iter().copied().collect(),
-                    None => ranks.keys().copied().collect(),
-                };
-                let mut num_running_reqs = 0u64;
-                let mut num_waiting_reqs = 0u64;
-                let mut num_waiting_uncached_tokens = 0u64;
-                let mut num_used_tokens = 0u64;
-                let mut num_total_tokens = 0u64;
-                let mut max_total_num_tokens = 0u64;
-                let mut max_running_requests = 0u64;
-                let mut oldest_at = None;
-                let mut prefill_throughput_tokens_per_s = 0.0f64;
-                let mut complete_prefill_sample = !required.is_empty();
+            // Hold `by_rank` shard guard while checking `expected` (same lock
+            // order as `rank_loads`) so a concurrent `forget_worker` cannot
+            // make a rank-incomplete worker degrade to all-known-ranks.
+            let expected = self.expected.get(url.as_str());
 
-                for rank in required {
-                    let (load, rank_tokens_per_s, fresh, at) = ranks.get(&rank)?;
-                    let native = load.native_cache.as_ref()?;
-                    if !fresh || load.max_total_num_tokens == 0 || native.max_running_requests == 0
-                    {
-                        return None;
-                    }
-                    num_running_reqs = num_running_reqs.saturating_add(load.num_running_reqs);
-                    num_waiting_reqs = num_waiting_reqs.saturating_add(load.num_waiting_reqs);
-                    num_waiting_uncached_tokens = num_waiting_uncached_tokens
-                        .saturating_add(native.num_waiting_uncached_tokens);
-                    num_used_tokens = num_used_tokens.saturating_add(load.num_tokens);
-                    num_total_tokens = num_total_tokens.saturating_add(native.num_total_tokens);
-                    max_total_num_tokens =
-                        max_total_num_tokens.saturating_add(load.max_total_num_tokens);
-                    max_running_requests =
-                        max_running_requests.saturating_add(native.max_running_requests);
-                    oldest_at = Some(oldest_at.map_or(*at, |oldest: Instant| oldest.min(*at)));
+            let mut num_running_reqs = 0u64;
+            let mut num_waiting_reqs = 0u64;
+            let mut num_tokens = 0u64;
+            let mut max_total_num_tokens = 0u64;
+            let mut min_pending = u64::MAX;
+            let mut oldest_at: Option<Instant> = None;
 
-                    match rank_tokens_per_s {
-                        Some(rate) => prefill_throughput_tokens_per_s += rate,
-                        None => complete_prefill_sample = false,
+            let mut native_valid = true;
+            let mut num_waiting_uncached_tokens = 0u64;
+            let mut num_total_tokens = 0u64;
+            let mut max_running_requests = 0u64;
+            let mut prefill_throughput_tokens_per_s = 0.0f64;
+            let mut complete_prefill_sample = true;
+            let mut worker_complete = true;
+
+            let mut visit_rank = |le: &LoadEntry| -> bool {
+                if now.saturating_duration_since(le.at) > self.freshness {
+                    return false;
+                }
+                let load = &le.load;
+                num_running_reqs = num_running_reqs.saturating_add(load.num_running_reqs);
+                num_waiting_reqs = num_waiting_reqs.saturating_add(load.num_waiting_reqs);
+                num_tokens = num_tokens.saturating_add(load.num_tokens);
+                max_total_num_tokens =
+                    max_total_num_tokens.saturating_add(load.max_total_num_tokens);
+                let uncached = load
+                    .native_cache
+                    .as_ref()
+                    .map_or(0, |n| n.num_waiting_uncached_tokens);
+                min_pending = min_pending.min(load.num_waiting_reqs.saturating_add(uncached));
+                oldest_at = Some(oldest_at.map_or(le.at, |oldest| oldest.min(le.at)));
+
+                if native_valid {
+                    match load.native_cache.as_ref() {
+                        Some(native)
+                            if load.max_total_num_tokens != 0
+                                && native.max_running_requests != 0 =>
+                        {
+                            num_waiting_uncached_tokens = num_waiting_uncached_tokens
+                                .saturating_add(native.num_waiting_uncached_tokens);
+                            num_total_tokens =
+                                num_total_tokens.saturating_add(native.num_total_tokens);
+                            max_running_requests =
+                                max_running_requests.saturating_add(native.max_running_requests);
+                            match le.prefill_tokens_per_s {
+                                Some(rate) => prefill_throughput_tokens_per_s += rate,
+                                None => complete_prefill_sample = false,
+                            }
+                        }
+                        _ => native_valid = false,
                     }
                 }
+                true
+            };
+
+            if let Some(expected_ranks) = expected.as_deref() {
+                for rank in expected_ranks {
+                    let Some(le) = ranks.get(rank) else {
+                        worker_complete = false;
+                        break;
+                    };
+                    if !visit_rank(le) {
+                        worker_complete = false;
+                        break;
+                    }
+                }
+            } else {
+                for le in ranks.values() {
+                    if !visit_rank(le) {
+                        worker_complete = false;
+                        break;
+                    }
+                }
+            }
+
+            if !worker_complete {
+                continue;
+            }
+            let Some(captured_at) = oldest_at else {
+                continue;
+            };
+
+            oldest_included_at =
+                Some(oldest_included_at.map_or(captured_at, |oldest| oldest.min(captured_at)));
+            let url_key = url.clone();
+            if native_valid {
                 let prefill_throughput_tokens_per_s =
                     complete_prefill_sample.then_some(prefill_throughput_tokens_per_s);
                 let estimated_prefill_queue_ms = prefill_throughput_tokens_per_s
                     .map(|rate| 1_000.0 * num_waiting_uncached_tokens as f64 / rate);
-                oldest_at.map(|captured_at| {
-                    (
-                        url,
-                        EngineReportedSchedulingLoad {
-                            num_running_reqs,
-                            num_waiting_reqs,
-                            num_waiting_uncached_tokens,
-                            num_used_tokens,
-                            num_total_tokens,
-                            max_total_num_tokens,
-                            max_running_requests,
-                            prefill_throughput_tokens_per_s,
-                            estimated_prefill_queue_ms,
-                            captured_at,
-                        },
-                    )
-                })
-            })
-            .collect()
+                native_cache_workers.insert(
+                    url_key.clone(),
+                    EngineReportedSchedulingLoad {
+                        num_running_reqs,
+                        num_waiting_reqs,
+                        num_waiting_uncached_tokens,
+                        num_used_tokens: num_tokens,
+                        num_total_tokens,
+                        max_total_num_tokens,
+                        max_running_requests,
+                        prefill_throughput_tokens_per_s,
+                        estimated_prefill_queue_ms,
+                        captured_at,
+                    },
+                );
+            }
+            min_rank_pending.insert(url_key.clone(), min_pending);
+            workers.insert(
+                url_key,
+                EngineReportedWorkerLoad {
+                    num_running_reqs,
+                    num_waiting_reqs,
+                    num_tokens,
+                    max_total_num_tokens,
+                    captured_at,
+                },
+            );
+        }
+
+        (
+            EngineReportedLoadSnapshot {
+                version,
+                data: Arc::new(SnapshotData {
+                    workers,
+                    min_rank_pending,
+                    native_cache_workers,
+                }),
+            },
+            oldest_included_at,
+        )
     }
 
     /// One fresh reading per DP rank of one worker, in rank order, for
@@ -712,13 +770,47 @@ impl EngineReportedLoadTable {
 
     /// Captures one immutable view for all routing decisions in a request.
     pub fn capture_snapshot(&self, now: Instant) -> EngineReportedLoadSnapshot {
-        let mut min_rank_pending = HashMap::new();
-        EngineReportedLoadSnapshot {
-            version: self.version.load(Ordering::Acquire),
-            workers: self.fresh_worker_loads(now, &mut min_rank_pending),
-            min_rank_pending,
-            native_cache_workers: self.fresh_native_cache_worker_loads(now),
+        let seq_before = self.seq.load(Ordering::Acquire);
+        if seq_before & 1 == 0 {
+            let cache = self.cache.read();
+            if let Some(cached) = cache.as_ref() {
+                if cached.seq == seq_before
+                    && now >= cached.built_at
+                    && cached
+                        .oldest_included_at
+                        .is_none_or(|at| now.saturating_duration_since(at) <= self.freshness)
+                {
+                    return cached.snapshot.clone();
+                }
+            }
         }
+
+        let (snapshot, oldest_included_at) = self.build_snapshot(now, seq_before >> 1);
+        let seq_after = self.seq.load(Ordering::Acquire);
+        if seq_before & 1 == 0 && seq_before == seq_after {
+            // Drop any replaced Arc<SnapshotData> outside the write lock.
+            let _evicted = {
+                let mut cache = self.cache.write();
+                if self.seq.load(Ordering::Acquire) == seq_before {
+                    let keep_existing = cache.as_ref().is_some_and(|c| {
+                        c.seq > seq_before || (c.seq == seq_before && c.built_at >= now)
+                    });
+                    if !keep_existing {
+                        cache.replace(CachedSnapshot {
+                            seq: seq_before,
+                            built_at: now,
+                            oldest_included_at,
+                            snapshot: snapshot.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+        }
+        snapshot
     }
 
     /// Aggregates fresh monotonic counters per worker on demand (not called on
@@ -812,9 +904,10 @@ impl EngineReportedLoadTable {
     /// Drop every rank entry (and the expected mark) for a worker. Called on
     /// worker removal so a re-added worker does not leave stale load behind.
     pub fn forget_worker(&self, url: &str) {
+        let _writer = self.writer.lock();
+        let _seq = SeqWriteGuard::enter(&self.seq);
         self.by_rank.remove(url);
         self.expected.remove(url);
-        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1162,5 +1255,190 @@ mod tests {
         assert_eq!(estimate(&t), Some(500.0));
         t.set(worker, 0, sample(3_000, 100, 50_000), now);
         assert_eq!(estimate(&t), None);
+    }
+
+    #[test]
+    fn snapshot_cache_reuses_arc_and_invalidates_on_mutations_and_ttl_boundary() {
+        let ttl = Duration::from_secs(5);
+        let t = EngineReportedLoadTable::with_freshness(ttl);
+        let t0 = Instant::now();
+        t.set("http://w1:30000", 0, load(2, 1), t0);
+
+        let s1 = t.capture_snapshot(t0);
+        let s2 = t.capture_snapshot(t0 + Duration::from_secs(2));
+        assert!(
+            Arc::ptr_eq(&s1.data, &s2.data),
+            "fresh read should reuse cached Arc"
+        );
+        assert_eq!(s1.version, 1);
+
+        // Exact TTL boundary (`age == ttl`) is still fresh and hits cache.
+        let at_boundary = t.capture_snapshot(t0 + ttl);
+        assert!(Arc::ptr_eq(&s1.data, &at_boundary.data));
+        assert!(at_boundary.fresh_load_for_url("http://w1:30000").is_some());
+
+        // 1ns past TTL must miss cache and drop the expired worker.
+        let past_boundary = t.capture_snapshot(t0 + ttl + Duration::from_nanos(1));
+        assert!(!Arc::ptr_eq(&s1.data, &past_boundary.data));
+        assert!(past_boundary
+            .fresh_load_for_url("http://w1:30000")
+            .is_none());
+
+        // Backward `now` (synthetic test / clock jitter before `built_at`) must still
+        // see the worker as fresh and must not overwrite the newer cached entry.
+        let earlier = t.capture_snapshot(t0 + Duration::from_secs(1));
+        assert!(earlier.fresh_load_for_url("http://w1:30000").is_some());
+        let after_again = t.capture_snapshot(t0 + ttl + Duration::from_secs(1));
+        assert!(Arc::ptr_eq(&past_boundary.data, &after_again.data));
+
+        // Mutations (`set`, `mark_expected_rank`, `forget_worker`) all invalidate cache.
+        let t1 = t0 + Duration::from_secs(10);
+        t.set("http://w1:30000", 0, load(4, 2), t1);
+        let s_after_set = t.capture_snapshot(t1);
+        assert_eq!(s_after_set.version, 2);
+        assert_eq!(
+            s_after_set
+                .fresh_load_for_url("http://w1:30000")
+                .unwrap()
+                .num_running_reqs,
+            4
+        );
+
+        // Duplicate `mark_expected_rank` is a no-op and keeps version/cache intact.
+        t.mark_expected_rank("http://w1:30000", 0);
+        let s_after_mark0 = t.capture_snapshot(t1);
+        assert_eq!(s_after_mark0.version, 3);
+        t.mark_expected_rank("http://w1:30000", 0);
+        let s_after_dup_mark = t.capture_snapshot(t1);
+        assert_eq!(s_after_dup_mark.version, 3);
+        assert!(Arc::ptr_eq(&s_after_mark0.data, &s_after_dup_mark.data));
+
+        // Adding missing expected rank invalidates cache and hides incomplete worker.
+        t.mark_expected_rank("http://w1:30000", 1);
+        let s_incomplete = t.capture_snapshot(t1);
+        assert_eq!(s_incomplete.version, 4);
+        assert!(s_incomplete.fresh_load_for_url("http://w1:30000").is_none());
+
+        t.set("http://w1:30000", 1, load(1, 0), t1);
+        let s_complete = t.capture_snapshot(t1);
+        assert!(s_complete.fresh_load_for_url("http://w1:30000").is_some());
+
+        t.forget_worker("http://w1:30000");
+        let s_forgotten = t.capture_snapshot(t1);
+        assert!(s_forgotten.fresh_load_for_url("http://w1:30000").is_none());
+    }
+
+    #[test]
+    fn single_pass_preserves_basic_vs_native_rules_and_edge_timestamps() {
+        let now = Instant::now();
+
+        // Duration::MAX freshness: empty table and future timestamp cache cleanly without overflow.
+        let max_ttl = EngineReportedLoadTable::with_freshness(Duration::MAX);
+        let empty1 = max_ttl.capture_snapshot(now);
+        let empty2 = max_ttl.capture_snapshot(now + Duration::from_secs(1));
+        assert!(Arc::ptr_eq(&empty1.data, &empty2.data));
+        max_ttl.set(
+            "http://future:30000",
+            0,
+            load(1, 0),
+            now + Duration::from_secs(10),
+        );
+        let f1 = max_ttl.capture_snapshot(now);
+        let f2 = max_ttl.capture_snapshot(now + Duration::from_secs(1));
+        assert!(Arc::ptr_eq(&f1.data, &f2.data));
+
+        // Finite TTL: worker with expected rank 0 fresh (but zero max_running_requests)
+        // plus an unadvertised truly-stale rank 99. Basic & min_rank_pending must
+        // still be kept (including uncached tokens), while native_cache_workers omits it.
+        let t = EngineReportedLoadTable::with_freshness(Duration::from_secs(5));
+        let mut r0 = load(3, 2);
+        r0.max_total_num_tokens = 1024;
+        r0.native_cache = Some(NativeCacheRankLoad {
+            num_waiting_uncached_tokens: 500,
+            num_total_tokens: 600,
+            max_running_requests: 0, // invalid for native
+            total_prefill_uncached_tokens: 0,
+            total_prefill_busy_us: 0,
+        });
+        t.mark_expected_rank("http://w:30000", 0);
+        t.set("http://w:30000", 0, r0, now);
+        t.set(
+            "http://w:30000",
+            99,
+            load(9, 9),
+            now - Duration::from_secs(60),
+        ); // unadvertised stale rank
+
+        let snap = t.capture_snapshot(now);
+        let basic = snap
+            .fresh_load_for_url("http://w:30000")
+            .expect("basic load must be retained when only native capacity is zero");
+        assert_eq!(basic.num_running_reqs, 3);
+        assert_eq!(basic.num_waiting_reqs, 2);
+        assert_eq!(
+            snap.fresh_min_rank_pending_for_url("http://w:30000"),
+            Some(502)
+        );
+        assert!(
+            snap.fresh_native_cache_load_for_url("http://w:30000")
+                .is_none(),
+            "zero max_running_requests must exclude worker from native_cache_workers"
+        );
+    }
+
+    #[test]
+    fn odd_seq_does_not_publish_or_read_cache_and_concurrent_readers_stay_consistent() {
+        let t = EngineReportedLoadTable::new();
+        let now = Instant::now();
+        t.set("http://w:30000", 0, load(1, 0), now);
+        let cached = t.capture_snapshot(now);
+
+        // Simulate an in-flight writer holding odd `seq`: capture must bypass and
+        // must not overwrite the cache with an odd-seq entry.
+        {
+            let _in_flight = SeqWriteGuard::enter(&t.seq);
+            let during = t.capture_snapshot(now);
+            assert!(!Arc::ptr_eq(&cached.data, &during.data));
+            assert_eq!(during.version, cached.version);
+            assert_eq!(t.cache.read().as_ref().unwrap().seq & 1, 0);
+        }
+        // Once the guard drops, `seq` is even again and advanced by 1 version.
+        let after = t.capture_snapshot(now);
+        assert_eq!(after.version, cached.version + 1);
+
+        // Multi-threaded stress: concurrent set/forget + capture_snapshot must never
+        // deadlock, leave `seq` odd, or serve stale data after writers finish.
+        let t_w = Arc::clone(&t);
+        let writer = std::thread::spawn(move || {
+            for i in 0..200u64 {
+                t_w.set("http://w:30000", 0, load(i, 0), now);
+                if i % 25 == 0 {
+                    t_w.forget_worker("http://temp:30000");
+                    t_w.set("http://temp:30000", 0, load(1, 0), now);
+                }
+            }
+        });
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let t_r = Arc::clone(&t);
+            readers.push(std::thread::spawn(move || {
+                for _ in 0..400 {
+                    let _ = t_r.capture_snapshot(now);
+                }
+            }));
+        }
+        writer.join().unwrap();
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(t.seq.load(Ordering::Acquire) & 1, 0);
+        let final_snap = t.capture_snapshot(now);
+        assert_eq!(
+            final_snap
+                .fresh_load_for_url("http://w:30000")
+                .unwrap()
+                .num_running_reqs,
+            199
+        );
     }
 }
