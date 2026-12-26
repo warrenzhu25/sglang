@@ -584,6 +584,122 @@ fn host_reclaim_spares_a_parent_of_queued_victims() {
 }
 
 #[test]
+fn nodeset_cursor_advances_across_head_middle_tail_discards() {
+    let mut set = crate::node::NodeSet::new();
+    assert_eq!(set.head(), None);
+
+    let (a, b, c, d) = (NodeIdx_(1), NodeIdx_(2), NodeIdx_(3), NodeIdx_(4));
+    for n in [a, b, c, d] {
+        set.add(n);
+    }
+
+    // Discard head, middle, and tail while advancing via head()/next_of().
+    let mut visited = Vec::new();
+    let mut cursor = set.head();
+    while let Some(id) = cursor {
+        cursor = set.next_of(id);
+        visited.push(id);
+        if id == a || id == c || id == d {
+            set.discard(id);
+        }
+    }
+    assert_eq!(visited, vec![a, b, c, d]);
+    assert_eq!(set.iter().collect::<Vec<_>>(), vec![b]);
+
+    // Discarding the sole remaining element empties the set.
+    let only = set.head().unwrap();
+    assert_eq!(set.next_of(only), None);
+    set.discard(only);
+    assert_eq!(set.head(), None);
+}
+
+#[test]
+fn host_reclaim_cursor_handles_zero_budget_stale_runs_locked_and_imminent_fallback() {
+    let mut tc = write_back_core();
+    let mut nodes = Vec::new();
+    for i in 1..=5i64 {
+        let key = vec![i];
+        insert(&mut tc, &key, &[i * 10]);
+        let handle = tc.match_prefix(&match_params(&key)).best_match_node_id;
+        tc.commit_backup(handle, Tensor::from_slice(&[i * 100]), HashMap::new())
+            .expect("live test node");
+        tc.mark_write_through_pending(vec![handle], handle)
+            .expect("live test node");
+        tc.finish_write_through(vec![handle], handle)
+            .expect("live test node");
+        nodes.push((handle, tc.arena.resolve(handle).unwrap()));
+    }
+    // Give node 1 (stale), node 2 (host-locked), node 3 (non-imminent reclaimable)
+    // device children; leave node 4 & node 5 as imminent D-leaves.
+    for i in 1..=3i64 {
+        insert(&mut tc, &vec![i, 99], &[i * 10, 99]);
+    }
+    // Make node 1 stale by dropping its host value directly without discarding from set.
+    let n1 = nodes[0].1;
+    let _ = tc.arena.node_mut(n1).take_host_value(FULL);
+    // Host-lock node 2 so pass 1 and pass 2 both skip it.
+    let n2 = nodes[1].1;
+    tc.arena.node_mut(n2).inc_host_lock_ref(FULL);
+
+    // Zero budget must be a strict no-op (does not even sweep leading stale entry).
+    let zero = tc.drive_host_eviction(FULL, 0);
+    assert!(zero.host_frees.is_empty());
+    assert!(tc.full_coexisting_host_nodes.contains(n1));
+
+    // Request 1 token: sweeps stale n1, skips locked n2, reclaims non-imminent n3 and stops.
+    let step1 = tc.drive_host_eviction(FULL, 1);
+    assert_eq!(step1.host_frees[&FULL][0].int64_value(&[0]), 300);
+    assert!(!tc.full_coexisting_host_nodes.contains(n1));
+    assert!(tc.full_coexisting_host_nodes.contains(n2));
+    assert!(!tc.full_coexisting_host_nodes.contains(nodes[2].1));
+    assert!(tc.full_coexisting_host_nodes.contains(nodes[3].1));
+    assert!(tc.full_coexisting_host_nodes.contains(nodes[4].1));
+
+    // Request 1 more token: pass 1 spares imminent n4/n5 (and skips locked n2),
+    // pass 2 falls back and reclaims n4 in insertion order, leaving n5 intact.
+    let step2 = tc.drive_host_eviction(FULL, 1);
+    assert_eq!(step2.host_frees[&FULL][0].int64_value(&[0]), 400);
+    assert!(!tc.full_coexisting_host_nodes.contains(nodes[3].1));
+    assert!(tc.full_coexisting_host_nodes.contains(nodes[4].1));
+}
+
+#[test]
+fn host_reclaim_preserves_insertion_order_across_demote_and_load_back() {
+    let mut tc = write_back_core();
+    let mut handles = Vec::new();
+    for i in 1..=2i64 {
+        let key = vec![i];
+        insert(&mut tc, &key, &[i * 10]);
+        let handle = tc.match_prefix(&match_params(&key)).best_match_node_id;
+        tc.commit_backup(handle, Tensor::from_slice(&[i * 100]), HashMap::new())
+            .expect("live test node");
+        tc.mark_write_through_pending(vec![handle], handle)
+            .expect("live test node");
+        tc.finish_write_through(vec![handle], handle)
+            .expect("live test node");
+        handles.push(handle);
+    }
+    let a_idx = tc.arena.resolve(handles[0]).unwrap();
+    let b_idx = tc.arena.resolve(handles[1]).unwrap();
+    assert_eq!(
+        tc.full_coexisting_host_nodes.iter().collect::<Vec<_>>(),
+        vec![a_idx, b_idx]
+    );
+
+    // Demote A and re-insert it before any reclaim runs: A must keep its
+    // original slot ahead of B (matching Python's dict.setdefault parity).
+    tc.demote(handles[0]).expect("demote A");
+    insert(&mut tc, &vec![1], &[10]);
+    assert_eq!(
+        tc.full_coexisting_host_nodes.iter().collect::<Vec<_>>(),
+        vec![a_idx, b_idx]
+    );
+
+    let step = tc.drive_host_eviction(FULL, 1);
+    assert_eq!(step.host_frees[&FULL][0].int64_value(&[0]), 100);
+}
+
+#[test]
 fn evict_end_clears_the_walk_and_allows_a_restart() {
     let mut tc = core();
     let (_a, b, _c) = evict_walk_setup(&mut tc);

@@ -205,15 +205,22 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
+        let mut skipped_imminent = false;
         for spare_imminent_demotes in [true, false] {
             if tracker[&FULL] >= num_tokens {
                 break;
             }
-            let candidates: Vec<NodeIdx_> = tree_core.full_coexisting_host_nodes.iter().collect();
-            for node_id in candidates {
+            if !spare_imminent_demotes && !skipped_imminent {
+                break;
+            }
+            let mut cursor = tree_core.full_coexisting_host_nodes.head();
+            while let Some(node_id) = cursor {
                 if tracker[&FULL] >= num_tokens {
                     break;
                 }
+                // Advance before any discard; `release_coexisting_host_value_`
+                // never modifies `full_coexisting_host_nodes` or frees slots.
+                cursor = tree_core.full_coexisting_host_nodes.next_of(node_id);
                 let node = tree_core.arena.node(node_id);
                 // Queued victims count as demoted.
                 if !node.has_device_value(FULL)
@@ -224,6 +231,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
                     continue;
                 }
                 if spare_imminent_demotes && tree_core.is_device_walk_candidate_(node_id) {
+                    skipped_imminent = true;
                     continue;
                 }
                 if !tree_core.can_reclaim_coexisting_host_value_(node_id, FULL) {

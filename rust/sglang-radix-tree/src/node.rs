@@ -2187,6 +2187,23 @@ impl NodeSet {
         self.len -= 1;
     }
 
+    /// First member in insertion order, or `None` when empty.
+    pub(crate) fn head(&self) -> Option<NodeIdx_> {
+        (self.head != Self::END).then_some(self.head)
+    }
+
+    /// Member immediately following `node_id` in insertion order, or `None` if
+    /// `node_id` is the tail. `node_id` must be a current member (callers
+    /// advancing a cursor must read `next_of(node_id)` before `discard(node_id)`).
+    pub(crate) fn next_of(&self, node_id: NodeIdx_) -> Option<NodeIdx_> {
+        debug_assert!(
+            self.contains(node_id),
+            "next_of called on node {node_id} not in NodeSet"
+        );
+        let (_, next) = (*self.links.get(node_id.0)?)?;
+        (next != Self::END).then_some(next)
+    }
+
     /// Visit members from `head` to `tail` by following each entry's `next` link.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = NodeIdx_> + '_ {
         // Keep an exact size hint so eviction heaps can reserve once.
