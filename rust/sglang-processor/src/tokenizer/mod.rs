@@ -1,10 +1,15 @@
 //! Tokenizer loading and encoding over Dynamo tokenizers.
 
+mod incremental;
+
 use std::{path::Path, sync::Arc};
 
 use dynamo_tokenizers::traits::Tokenizer as _;
 use dynamo_tokenizers::{HuggingFaceTokenizer, Tokenizer, TokenizerOptions};
 
+use self::incremental::{
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_ENTRIES, IncrementalPlan, IncrementalPrefixCache, LookupResult,
+};
 use crate::ProcessorError as Error;
 use crate::model_files::resolve_tokenizer_file;
 
@@ -80,6 +85,14 @@ pub struct DynamoTokenizer {
     /// Set when Python restores `add_bos_token` (see [`restores_add_bos`]): an
     /// encode with specials is then this BOS plus the encode without them.
     restored_bos: Option<i32>,
+    /// Optional opt-in exact incremental prefix cache (`SGLANG_RUST_INCREMENTAL_ENCODE=1`).
+    incremental: Option<IncrementalPrefixCache>,
+}
+
+fn incremental_encode_env_enabled() -> bool {
+    std::env::var("SGLANG_RUST_INCREMENTAL_ENCODE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }
 
 /// Load the default tokenizer from a file, model directory, or HF Hub repo id
@@ -100,6 +113,16 @@ fn tokenizer_file(path: &str, revision: Option<&str>) -> Result<String, String> 
             "no supported tokenizer file found for '{path}' (expected tokenizer.json, tiktoken.model, or *.tiktoken)"
         )
     })
+}
+
+fn load_merged_spec(file: &Path) -> Result<serde_json::Value, String> {
+    let data = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let mut spec: serde_json::Value =
+        serde_json::from_slice(&data).map_err(|e| format!("parse {}: {e}", file.display()))?;
+    if let Some(model_dir) = file.parent() {
+        dynamo_tokenizers::hf::merge_special_tokens_from_config(&mut spec, model_dir);
+    }
+    Ok(spec)
 }
 
 fn load_resolved_tokenizer(file: &str, add_special_tokens: bool) -> Result<Tokenizer, String> {
@@ -163,6 +186,7 @@ impl DynamoTokenizer {
             fast: None,
             bos: None,
             restored_bos: None,
+            incremental: None,
         }
     }
 
@@ -179,17 +203,43 @@ impl DynamoTokenizer {
         revision: Option<&str>,
         backend: TokenizerBackend,
     ) -> Result<Self, String> {
+        Self::load_with_options(path, revision, backend, incremental_encode_env_enabled())
+    }
+
+    /// Load with explicit incremental-encoding toggle (used by `load_with_backend`
+    /// and deterministic unit tests).
+    pub fn load_with_options(
+        path: &str,
+        revision: Option<&str>,
+        backend: TokenizerBackend,
+        enable_incremental: bool,
+    ) -> Result<Self, String> {
         let file = tokenizer_file(path, revision)?;
         let mut tokenizer = if backend == TokenizerBackend::Fastokens && file.ends_with(".json") {
-            Self::load_fastokens(Path::new(&file))?
+            Self::load_fastokens(Path::new(&file), enable_incremental)?
         } else {
             if backend == TokenizerBackend::Fastokens {
                 tracing::warn!(%file, "using the checkpoint's tiktoken backend with --tokenizer-backend fastokens");
             }
-            Self::new(
+            let mut tok = Self::new(
                 load_resolved_tokenizer(&file, false)?,
                 load_resolved_tokenizer(&file, true)?,
-            )
+            );
+            if enable_incremental
+                && file.ends_with(".json")
+                && let Ok(spec) = load_merged_spec(Path::new(&file))
+                && let Some(plan) = IncrementalPlan::from_spec(&spec, |token| {
+                    tok.without_specials.token_to_id(token).ok().flatten()
+                })
+            {
+                tracing::info!(%file, "enabled exact incremental prompt encoding cache");
+                tok.incremental = Some(IncrementalPrefixCache::new(
+                    plan,
+                    DEFAULT_MAX_ENTRIES,
+                    DEFAULT_MAX_BYTES,
+                ));
+            }
+            tok
         };
         let config = crate::resolve_model_file(path, revision, "tokenizer_config.json")
             .and_then(|file| std::fs::read_to_string(file).ok())
@@ -201,13 +251,13 @@ impl DynamoTokenizer {
         Ok(tokenizer)
     }
 
-    fn load_fastokens(file: &Path) -> Result<Self, String> {
-        let data = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-        let mut spec: serde_json::Value =
-            serde_json::from_slice(&data).map_err(|e| format!("parse {}: {e}", file.display()))?;
-        if let Some(model_dir) = file.parent() {
-            dynamo_tokenizers::hf::merge_special_tokens_from_config(&mut spec, model_dir);
-        }
+    /// Whether exact incremental prompt encoding is active on this tokenizer.
+    pub fn incremental_encode_enabled(&self) -> bool {
+        self.incremental.is_some()
+    }
+
+    fn load_fastokens(file: &Path, enable_incremental: bool) -> Result<Self, String> {
+        let mut spec = load_merged_spec(file)?;
 
         // Build the HF decoder/fallback and fastokens encoder from the same merged
         // JSON spec so both backends share the exact added tokens and matching flags.
@@ -242,6 +292,20 @@ impl DynamoTokenizer {
             }
         }
 
+        // Build the incremental plan before moving `spec` into fastokens so we
+        // never deep-clone the full tokenizer JSON.
+        let incremental = if enable_incremental {
+            IncrementalPlan::from_spec(&spec, |tok| {
+                without_specials.token_to_id(tok).ok().flatten()
+            })
+            .map(|plan| {
+                tracing::info!(path = %file.display(), "enabled exact incremental prompt encoding cache");
+                IncrementalPrefixCache::new(plan, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES)
+            })
+        } else {
+            None
+        };
+
         let fast = if !bpe_covers_input(&spec) {
             tracing::warn!(path = %file.display(), "fastokens needs an UNK token or full byte coverage for BPE; using Hugging Face");
             None
@@ -265,6 +329,7 @@ impl DynamoTokenizer {
             fast,
             bos: None,
             restored_bos: None,
+            incremental,
         })
     }
 
@@ -280,6 +345,66 @@ impl DynamoTokenizer {
     /// The handle that adds the tokenizer's specials, which decoding shares.
     pub fn tokenizer(&self) -> &dynamo_tokenizers::Tokenizer {
         &self.with_specials
+    }
+
+    fn encode_without_specials_primary_only(&self, text: &str) -> Result<Option<Vec<i32>>, Error> {
+        if let Some(fast) = &self.fast {
+            return Ok(fast
+                .encode_with_special_tokens(text, false)
+                .ok()
+                .map(|ids| ids.into_iter().map(|id| id as i32).collect()));
+        }
+        let encoding = self
+            .without_specials
+            .encode(text)
+            .map_err(|e| Error::Tokenize(e.to_string()))?;
+        Ok(Some(with_bos(None, &encoding)))
+    }
+
+    fn encode_with_incremental(
+        &self,
+        cache: &IncrementalPrefixCache,
+        text: &str,
+        bos: Option<i32>,
+    ) -> Result<Vec<i32>, Error> {
+        let ids = match cache.lookup(text) {
+            LookupResult::Exact(ids) => ids,
+            LookupResult::Prefix {
+                mut prefix_ids,
+                cut_byte,
+            } => match self.encode_without_specials_primary_only(&text[cut_byte..])? {
+                Some(suffix_ids) => {
+                    prefix_ids.extend_from_slice(&suffix_ids);
+                    cache.insert(text, &prefix_ids);
+                    prefix_ids
+                }
+                None => {
+                    // Never stitch a fastokens prefix with an HF fallback suffix.
+                    let encoding = self
+                        .without_specials
+                        .encode(text)
+                        .map_err(|e| Error::Tokenize(e.to_string()))?;
+                    with_bos(None, &encoding)
+                }
+            },
+            LookupResult::Miss => match self.encode_without_specials_primary_only(text)? {
+                Some(ids) => {
+                    cache.insert(text, &ids);
+                    ids
+                }
+                None => {
+                    let encoding = self
+                        .without_specials
+                        .encode(text)
+                        .map_err(|e| Error::Tokenize(e.to_string()))?;
+                    with_bos(None, &encoding)
+                }
+            },
+        };
+        Ok(match bos {
+            Some(bos_id) => std::iter::once(bos_id).chain(ids).collect(),
+            None => ids,
+        })
     }
 }
 
@@ -340,6 +465,11 @@ impl TextTokenizer for DynamoTokenizer {
 
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, Error> {
         let (handle, bos) = self.handle(add_special_tokens);
+        if let Some(cache) = &self.incremental
+            && (!add_special_tokens || self.restored_bos.is_some())
+        {
+            return self.encode_with_incremental(cache, text, bos);
+        }
         if let Some(fast) = &self.fast
             && let Ok(ids) =
                 fast.encode_with_special_tokens(text, add_special_tokens && bos.is_none())
@@ -775,5 +905,386 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Build a Gemma-4-style `Replace(" " -> "▁")` + `pre_tokenizer: null` BPE
+    /// fixture with full `<0x00>..=<0xFF>` byte fallback, an interior-metaspace
+    /// exception token (`>▁</`), a multi-metaspace token (`▁a▁b▁c`), and a
+    /// special turn token (`<turn|>`).
+    fn write_gemma4_like_tokenizer(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "processor-inc-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut vocab = serde_json::Map::new();
+        let mut next_id = 0u64;
+        let mut add = |piece: &str| {
+            if !vocab.contains_key(piece) {
+                vocab.insert(piece.to_string(), next_id.into());
+                next_id += 1;
+            }
+        };
+
+        add("<unk>");
+        add("<bos>");
+        add("<turn|>");
+        add("\u{2581}");
+        for byte in 0u8..=255 {
+            add(&format!("<0x{byte:02X}>"));
+        }
+        for ch in ('a'..='z')
+            .chain('A'..='Z')
+            .chain('0'..='9')
+            .chain(['<', '>', '/', '.', ',', ':', '\n', '-', '_'])
+        {
+            add(&ch.to_string());
+        }
+        // Standard word merges + multi-space merges + interior-metaspace
+        // exception tokens (`>▁</` and `▁a▁b▁c`).
+        let merges: Vec<&str> = vec![
+            "\u{2581} \u{2581}",
+            "h e",
+            "he l",
+            "hel l",
+            "hell o",
+            "\u{2581} hello",
+            "w o",
+            "wo r",
+            "wor l",
+            "worl d",
+            "\u{2581} world",
+            "t u",
+            "tu r",
+            "tur n",
+            "\u{2581} turn",
+            "> \u{2581}",
+            ">\u{2581} <",
+            ">\u{2581}< /",
+            "\u{2581} a",
+            "\u{2581}a \u{2581}",
+            "\u{2581}a\u{2581} b",
+            "\u{2581}a\u{2581}b \u{2581}",
+            "\u{2581}a\u{2581}b\u{2581} c",
+        ];
+        for m in &merges {
+            let (l, r) = m.split_once(' ').unwrap();
+            add(&format!("{l}{r}"));
+        }
+
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<turn|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": "<unk>",
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": true,
+                "ignore_merges": false,
+                "vocab": vocab,
+                "merges": merges
+            }
+        });
+        std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"bos_token": "<bos>", "tokenizer_class": "GemmaTokenizer"}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn incremental_encode_matches_whole_prompt_across_tricky_boundaries() {
+        let dir = write_gemma4_like_tokenizer("parity");
+        let path = dir.to_str().unwrap();
+        for backend in [TokenizerBackend::HuggingFace, TokenizerBackend::Fastokens] {
+            let whole = DynamoTokenizer::load_with_options(path, None, backend, false).unwrap();
+            let inc = DynamoTokenizer::load_with_options(path, None, backend, true).unwrap();
+            if backend == TokenizerBackend::Fastokens {
+                assert!(inc.fast.is_some(), "fastokens must actually load in test");
+            }
+            assert!(
+                inc.incremental_encode_enabled(),
+                "expected incremental cache enabled for {backend:?}"
+            );
+
+            // Build a multi-turn prompt > 256 bytes, then append tricky cases:
+            // - Gemma-4 `>▁</` spanning the boundary (`>` at end of prefix, ` </` appended)
+            // - Multi-metaspace `▁a▁b▁c` spanning the boundary
+            // - Multi-space runs (`   `)
+            // - UTF-8 emojis (4-byte byte-fallback `<0xXX>`)
+            // - Literal `▁` (must bypass cache cleanly and stay exact)
+            // - Special token `<turn|>`
+            let base = format!(
+                "{}hello world <turn|>\n",
+                "hello world turn 0: ".repeat(18)
+            );
+            assert_eq!(
+                inc.encode(&base, false).unwrap(),
+                whole.encode(&base, false).unwrap()
+            );
+            // Exact hit on identical prompt.
+            assert_eq!(
+                inc.encode(&base, false).unwrap(),
+                whole.encode(&base, false).unwrap()
+            );
+
+            let turns = [
+                format!("{base}hello world turn 1 >"),
+                format!("{base}hello world turn 1 > </tag>"),
+                format!("{base}hello world turn 1 > </tag> a b"),
+                format!("{base}hello world turn 1 > </tag> a b c"),
+                format!("{base}hello world turn 1 > </tag> a b c   spaced"),
+                format!("{base}hello world turn 1 > </tag> a b c   spaced 🚀🔥"),
+                format!("{base}hello world turn 1 > </tag> a b\u{2581}c literal"),
+                format!("{base}hello world turn 1 <turn|>\nhello world"),
+            ];
+            for (i, prompt) in turns.iter().enumerate() {
+                assert_eq!(
+                    inc.encode(prompt, false).unwrap(),
+                    whole.encode(prompt, false).unwrap(),
+                    "mismatch at turn {i} ({backend:?})"
+                );
+                // Also verify restored_bos (`add_special_tokens = true`).
+                assert_eq!(
+                    inc.encode(prompt, true).unwrap(),
+                    whole.encode(prompt, true).unwrap(),
+                    "mismatch with BOS at turn {i} ({backend:?})"
+                );
+            }
+            // Verify actual cache hit occurred on a real extension.
+            let cache = inc.incremental.as_ref().unwrap();
+            let extended = format!("{base}hello world turn 1 > </tag> next message");
+            assert!(
+                matches!(cache.lookup(&extended), LookupResult::Prefix { cut_byte, .. } if cut_byte >= 256),
+                "expected incremental prefix hit for {backend:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn incremental_startup_rejects_unsafe_byte_fallback_merge_and_pretokenizer() {
+        let dir = write_gemma4_like_tokenizer("reject");
+        let spec_bytes = std::fs::read(dir.join("tokenizer.json")).unwrap();
+        let base_spec: serde_json::Value = serde_json::from_slice(&spec_bytes).unwrap();
+        let lookup = |tok: &str| {
+            base_spec["model"]["vocab"]
+                .get(tok)
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v as u32)
+        };
+        assert!(IncrementalPlan::from_spec(&base_spec, lookup).is_some());
+
+        // 1. `<0x71>` participating in a merge must be rejected.
+        let mut bad_merge = base_spec.clone();
+        bad_merge["model"]["merges"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("<0x71> \u{2581}"));
+        assert!(IncrementalPlan::from_spec(&bad_merge, lookup).is_none());
+
+        // 2. Non-null pre_tokenizer must be rejected.
+        let mut bad_pretok = base_spec.clone();
+        bad_pretok["pre_tokenizer"] = serde_json::json!({"type": "Whitespace"});
+        assert!(IncrementalPlan::from_spec(&bad_pretok, lookup).is_none());
+
+        // 3. `byte_fallback: false` must be rejected (prevents OOV drop / UNK offset drift).
+        let mut no_bf = base_spec.clone();
+        no_bf["model"]["byte_fallback"] = serde_json::json!(false);
+        assert!(IncrementalPlan::from_spec(&no_bf, lookup).is_none());
+
+        // 4. `added_token` with `lstrip: true` must be rejected.
+        let mut bad_added = base_spec.clone();
+        bad_added["added_tokens"][2]["lstrip"] = serde_json::json!(true);
+        assert!(IncrementalPlan::from_spec(&bad_added, lookup).is_none());
+
+        // 5. Duplicate numeric IDs in `model.vocab` must be rejected.
+        let mut dup_id = base_spec.clone();
+        let existing_gt_id = dup_id["model"]["vocab"][">"].clone();
+        dup_id["model"]["vocab"]
+            .as_object_mut()
+            .unwrap()
+            .insert("alias_for_gt".to_string(), existing_gt_id);
+        assert!(IncrementalPlan::from_spec(&dup_id, lookup).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn incremental_cache_true_lru_and_poison_recovery() {
+        let dir = write_gemma4_like_tokenizer("lru-poison");
+        let path = dir.to_str().unwrap();
+        let tok =
+            DynamoTokenizer::load_with_options(path, None, TokenizerBackend::HuggingFace, true)
+                .unwrap();
+        let spec = load_merged_spec(&dir.join("tokenizer.json")).unwrap();
+        let plan = IncrementalPlan::from_spec(&spec, |t| {
+            tok.without_specials.token_to_id(t).ok().flatten()
+        })
+        .unwrap();
+        let cache = IncrementalPrefixCache::new(plan, 2, 1024 * 1024);
+
+        let a = format!("{} alpha", "hello world turn 0: ".repeat(15));
+        let b = format!("{} beta", "hello world turn 0: ".repeat(15));
+        let c = format!("{} gamma", "hello world turn 0: ".repeat(15));
+        let ids_a = tok.encode(&a, false).unwrap();
+        let ids_b = tok.encode(&b, false).unwrap();
+        let ids_c = tok.encode(&c, false).unwrap();
+
+        cache.insert(&a, &ids_a);
+        cache.insert(&b, &ids_b);
+        // Touch `a` (exact hit) so `b` becomes the LRU victim.
+        assert!(matches!(cache.lookup(&a), LookupResult::Exact(_)));
+        cache.insert(&c, &ids_c);
+        assert!(matches!(cache.lookup(&a), LookupResult::Exact(_)));
+        assert!(matches!(cache.lookup(&c), LookupResult::Exact(_)));
+        // `b` was evicted, so exact lookup for `b` must not return Exact.
+        assert!(!matches!(cache.lookup(&b), LookupResult::Exact(_)));
+
+        // Inject a mutex poison via a panic while holding the lock, then verify
+        // the cache clears cleanly and accepts subsequent inserts and hits.
+        cache.poison_for_test();
+        assert!(matches!(cache.lookup(&a), LookupResult::Miss));
+        cache.insert(&a, &ids_a);
+        assert!(matches!(cache.lookup(&a), LookupResult::Exact(_)));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn incremental_encode_concurrent_threads_remain_exact() {
+        let dir = write_gemma4_like_tokenizer("concurrent");
+        let path = dir.to_str().unwrap();
+        let whole = Arc::new(
+            DynamoTokenizer::load_with_options(path, None, TokenizerBackend::HuggingFace, false)
+                .unwrap(),
+        );
+        let inc = Arc::new(
+            DynamoTokenizer::load_with_options(path, None, TokenizerBackend::HuggingFace, true)
+                .unwrap(),
+        );
+        let base = "hello world turn 0: ".repeat(30);
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let whole = Arc::clone(&whole);
+                let inc = Arc::clone(&inc);
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    let mut prompt = format!("{base}thread {tid}:");
+                    for turn in 0..20 {
+                        prompt.push_str(&format!(" hello world turn {turn} > </tag> 🚀"));
+                        let got = inc.encode(&prompt, false).unwrap();
+                        let exp = whole.encode(&prompt, false).unwrap();
+                        assert_eq!(got, exp);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn incremental_encode_200_turn_differential_fuzz_and_latency_bench() {
+        let dir = write_gemma4_like_tokenizer("fuzz-bench");
+        let path = dir.to_str().unwrap();
+        let whole =
+            DynamoTokenizer::load_with_options(path, None, TokenizerBackend::HuggingFace, false)
+                .unwrap();
+        let inc =
+            DynamoTokenizer::load_with_options(path, None, TokenizerBackend::HuggingFace, true)
+                .unwrap();
+
+        let fragments = [
+            " hello world",
+            " >",
+            " </tag>",
+            " a b",
+            " c",
+            "   ",
+            " turn 42:",
+            "<turn|>\n",
+            " 🚀🔥",
+            " café",
+        ];
+        let mut rng: u64 = 0x5EED_5050_1u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut prompt = "hello world system prompt: ".repeat(15);
+        let mut hits = 0usize;
+        for step in 0..200 {
+            let frag = fragments[(next_u64() as usize) % fragments.len()];
+            prompt.push_str(frag);
+            if matches!(
+                inc.incremental.as_ref().unwrap().lookup(&prompt),
+                LookupResult::Prefix { .. } | LookupResult::Exact(_)
+            ) {
+                hits += 1;
+            }
+            let got = inc.encode(&prompt, false).unwrap();
+            let exp = whole.encode(&prompt, false).unwrap();
+            assert_eq!(got, exp, "differential mismatch at fuzz step {step}");
+            if step % 20 == 0 {
+                // Fork a literal-metaspace variant: must bypass cache and stay exact.
+                let with_meta = format!("{prompt} a b\u{2581}c");
+                assert!(matches!(
+                    inc.incremental.as_ref().unwrap().lookup(&with_meta),
+                    LookupResult::Miss
+                ));
+                assert_eq!(
+                    inc.encode(&with_meta, false).unwrap(),
+                    whole.encode(&with_meta, false).unwrap()
+                );
+            }
+        }
+        assert!(hits > 150, "expected >150 incremental cache hits, got {hits}");
+
+        // 16K-token-scale multi-turn microbenchmark (20 turns extending a ~64KB prompt).
+        let mut long_prompt = "hello world turn 0 context: ".repeat(2200);
+        let _ = inc.encode(&long_prompt, false).unwrap();
+        let mut whole_ns = 0u128;
+        let mut inc_ns = 0u128;
+        for turn in 1..=20 {
+            long_prompt.push_str(&format!(" hello world turn {turn} appended message."));
+            let t0 = std::time::Instant::now();
+            let exp = whole.encode(&long_prompt, false).unwrap();
+            whole_ns += t0.elapsed().as_nanos();
+
+            let t1 = std::time::Instant::now();
+            let got = inc.encode(&long_prompt, false).unwrap();
+            inc_ns += t1.elapsed().as_nanos();
+            assert_eq!(got, exp);
+        }
+        let speedup = whole_ns as f64 / inc_ns.max(1) as f64;
+        eprintln!(
+            "[#50501 bench] 20 turns x ~64KB prompt: whole={:.2}ms inc={:.2}ms speedup={:.1}x",
+            whole_ns as f64 / 1e6,
+            inc_ns as f64 / 1e6,
+            speedup
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
