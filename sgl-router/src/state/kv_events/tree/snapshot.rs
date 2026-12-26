@@ -178,11 +178,41 @@ const SNAPSHOT_LOCK_CHUNK: usize = 4096;
 type LoraAliases = Vec<(u32, Vec<sgl_kv_indexer::lora::LoraBlock>)>;
 
 impl HashTree {
-    /// Hold the LoRA map across the tree walk so aliases and their carriers
-    /// describe the same LoRA state. Base-model writers retain the old path.
+    /// Export the tree alongside any LoRA alias mappings.
+    ///
+    /// When no LoRA blocks are present, takes an unlocked optimistic snapshot
+    /// and verifies the LoRA mutation epoch did not advance during the walk so
+    /// base-model `remove_event`/`clear_worker` writers are not stalled by a
+    /// full-tree export. When LoRA blocks are present (or race in mid-walk),
+    /// holds the LoRA lock across the walk so aliases and their carriers
+    /// describe the same LoRA state.
     pub(crate) fn export_with_lora(&self) -> (Vec<KvWorkerId>, Vec<SnapshotNode>, LoraAliases) {
-        let maps = self.lora.lock();
+        self.export_with_lora_with_hook(|| {})
+    }
+
+    fn export_with_lora_with_hook(
+        &self,
+        on_optimistic_walk: impl FnOnce(),
+    ) -> (Vec<KvWorkerId>, Vec<SnapshotNode>, LoraAliases) {
+        let epoch0 = {
+            let lora = self.lora.lock();
+            (!lora
+                .maps
+                .values()
+                .any(sgl_kv_indexer::lora::LoraIndex::has_blocks))
+            .then_some(lora.epoch)
+        };
+        if let Some(epoch0) = epoch0 {
+            on_optimistic_walk();
+            let (workers, nodes) = self.export_snapshot();
+            if self.lora.lock().epoch == epoch0 {
+                return (workers, nodes, Vec::new());
+            }
+            // Drop optimistic export buffers before falling back to locked export.
+        }
+        let lora = self.lora.lock();
         let (workers, nodes) = self.export_snapshot();
+        let maps = &lora.maps;
         if !maps
             .values()
             .any(sgl_kv_indexer::lora::LoraIndex::has_blocks)
@@ -542,6 +572,7 @@ mod tests {
         assert!(restored
             .lora
             .lock()
+            .maps
             .get(&worker)
             .unwrap()
             .snapshot()
@@ -551,6 +582,154 @@ mod tests {
             tree.prefix_depths(None, &keys),
             HashMap::from([(other_rank, 2)])
         );
+    }
+
+    #[test]
+    fn export_with_lora_does_not_hold_lora_lock_when_no_lora_blocks_present() {
+        let tree = HashTree::new();
+        let w = KvWorkerId::new("http://w1:30000".into(), 0);
+        for i in 1..=64i64 {
+            tree.insert(&w, None, &[i * 100, i * 100 + 1]);
+        }
+
+        let mut hook_ran = false;
+        let (_workers, nodes, aliases) = tree.export_with_lora_with_hook(|| {
+            hook_ran = true;
+            assert!(
+                tree.lora.try_lock().is_some(),
+                "0-LoRA optimistic export must not hold the lora mutex during export_snapshot"
+            );
+            // A base-model remove_event runs to completion without blocking.
+            tree.remove_event(&w, &[100], Tiers::ALL);
+        });
+        assert!(hook_ran);
+        assert!(aliases.is_empty());
+        assert!(!nodes.is_empty());
+    }
+
+    #[test]
+    fn export_with_lora_falls_back_when_lora_stored_mid_walk() {
+        let tree = HashTree::new();
+        let w = KvWorkerId::new("http://w1:30000".into(), 0);
+        tree.insert(&w, None, &[100]);
+
+        let ns = crate::state::kv_events::CacheNamespace {
+            cache_salt: None,
+            lora_name: Some("adapter-a".to_string()),
+            ambiguous: false,
+        };
+        let toks = vec![11u32, 12u32];
+        let lookup_keys = ns.block_hashes(&toks, 2, false);
+        let event = crate::state::kv_events::wire::BlockStored {
+            block_hashes: vec![10_001],
+            parent_block_hash: None,
+            token_ids: toks,
+            block_size: 2,
+            lora_id: Some(1),
+            lora_name: Some("adapter-a".to_string()),
+            medium: Some("GPU".to_string()),
+            cache_salt: None,
+            is_bigram: false,
+        };
+
+        let mut hook_ran = false;
+        let (workers, nodes, aliases) = tree.export_with_lora_with_hook(|| {
+            hook_ran = true;
+            // Concurrent LoRA store bumps `lora.epoch` during the optimistic walk.
+            tree.store_event(&w, &event);
+        });
+        assert!(hook_ran);
+        assert_eq!(aliases.len(), 1);
+        let (worker_idx, blocks) = &aliases[0];
+        assert_eq!(workers[*worker_idx as usize], w);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].lookup, lookup_keys[0]);
+        assert_eq!(blocks[0].tiers, Tiers::DEVICE.bits());
+        assert!(nodes.iter().any(|n| n.block_hash == lookup_keys[0]));
+    }
+
+    #[test]
+    fn export_with_lora_empty_lora_index_base_remove_does_not_bump_epoch() {
+        let tree = HashTree::new();
+        let w = KvWorkerId::new("http://w1:30000".into(), 0);
+        tree.insert(&w, None, &[500, 501]);
+        let event = crate::state::kv_events::wire::BlockStored {
+            block_hashes: vec![20_001],
+            parent_block_hash: None,
+            token_ids: vec![7, 8],
+            block_size: 2,
+            lora_id: Some(1),
+            lora_name: Some("adapter-tmp".to_string()),
+            medium: Some("GPU".to_string()),
+            cache_salt: None,
+            is_bigram: false,
+        };
+        tree.store_event(&w, &event);
+        tree.remove_event(&w, &[20_001], Tiers::ALL);
+        // Empty LoraIndex remains in `maps`, but has_blocks() is false.
+        let epoch_before = tree.lora.lock().epoch;
+
+        let mut hook_ran = false;
+        let (_workers, _nodes, aliases) = tree.export_with_lora_with_hook(|| {
+            hook_ran = true;
+            // Base-model passthrough removal must NOT bump epoch or force fallback.
+            tree.remove_event(&w, &[500], Tiers::ALL);
+            assert_eq!(tree.lora.lock().epoch, epoch_before);
+        });
+        assert!(hook_ran);
+        assert!(aliases.is_empty());
+        assert_eq!(tree.lora.lock().epoch, epoch_before);
+    }
+
+    #[test]
+    fn remove_event_batches_lora_removals_across_distinct_tier_bitmasks() {
+        let tree = HashTree::new();
+        let w = KvWorkerId::new("http://w1:30000".into(), 0);
+        let ns = crate::state::kv_events::CacheNamespace {
+            cache_salt: None,
+            lora_name: Some("adapter-batch".to_string()),
+            ambiguous: false,
+        };
+        let make_event = |hashes: Vec<i64>, toks: Vec<u32>, medium: &str| {
+            crate::state::kv_events::wire::BlockStored {
+                block_hashes: hashes,
+                parent_block_hash: None,
+                token_ids: toks,
+                block_size: 2,
+                lora_id: Some(1),
+                lora_name: Some("adapter-batch".to_string()),
+                medium: Some(medium.to_string()),
+                cache_salt: None,
+                is_bigram: false,
+            }
+        };
+        // Three distinct chains with different tier bitmasks:
+        // 100 -> DEVICE only (0x01), 200 -> HOST only (0x02), 300 -> DEVICE|HOST (0x03).
+        tree.store_event(&w, &make_event(vec![100], vec![1, 2], "GPU"));
+        tree.store_event(&w, &make_event(vec![200], vec![3, 4], "CPU_PINNED"));
+        tree.store_event(&w, &make_event(vec![300], vec![5, 6], "GPU"));
+        tree.store_event(&w, &make_event(vec![300], vec![5, 6], "CPU_PINNED"));
+        // Keep a fourth block untouched to verify selective removal.
+        tree.store_event(&w, &make_event(vec![400], vec![7, 8], "GPU"));
+
+        let k1 = ns.block_hashes(&[1, 2], 2, false);
+        let k2 = ns.block_hashes(&[3, 4], 2, false);
+        let k3 = ns.block_hashes(&[5, 6], 2, false);
+        let k4 = ns.block_hashes(&[7, 8], 2, false);
+
+        // Single remove_event exercises 3 distinct lost-tier buckets + duplicate hash.
+        tree.remove_event(&w, &[100, 200, 300, 200], Tiers::ALL);
+
+        assert!(tree.prefix_depths(None, &k1).is_empty());
+        assert!(tree.prefix_depths(None, &k2).is_empty());
+        assert!(tree.prefix_depths(None, &k3).is_empty());
+        assert_eq!(
+            tree.prefix_depths(None, &k4),
+            HashMap::from([(w.clone(), 1)])
+        );
+        let remaining = tree.lora.lock().maps.get(&w).unwrap().snapshot();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].lookup, k4[0]);
     }
 
     fn rec(

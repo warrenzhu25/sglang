@@ -1183,6 +1183,15 @@ impl TreeState {
     }
 }
 
+/// Per-worker LoRA alias maps paired with a monotonic mutation epoch so
+/// [`HashTree::export_with_lora`] can take an unlocked fast path when no LoRA
+/// blocks are present and fall back if LoRA state changes concurrently.
+#[derive(Debug, Default)]
+struct LoraState {
+    maps: HashMap<KvWorkerId, sgl_kv_indexer::lora::LoraIndex>,
+    epoch: u64,
+}
+
 /// Public hash-keyed radix tree. Cheap to clone an [`Arc`] of; the
 /// underlying state is `Send + Sync`. Split into [`N_SHARDS`] independent
 /// [`TreeState`]s keyed by chain root, with writers serialised by
@@ -1194,7 +1203,7 @@ pub struct HashTree {
     /// cross-shard scan that chose its target are atomic against the other
     /// writer. Readers never take it.
     writer: Mutex<()>,
-    pub(super) lora: Mutex<HashMap<KvWorkerId, sgl_kv_indexer::lora::LoraIndex>>,
+    lora: Mutex<LoraState>,
     /// Route-time predictions, kept apart from the event-driven shards.
     pending: PendingPrefixes,
     /// Where each chat with images was routed, per worker URL. KV events can
@@ -1226,7 +1235,7 @@ impl HashTree {
         Self {
             shards,
             writer: Mutex::new(()),
-            lora: Mutex::new(HashMap::new()),
+            lora: Mutex::new(LoraState::default()),
             pending: PendingPrefixes::default(),
             media: PendingPrefixes::default(),
             media_ranks: PendingPrefixes::default(),
@@ -1466,9 +1475,14 @@ impl HashTree {
             self.insert_tiered(worker, event.parent_block_hash, &event.block_hashes, tiers);
             return;
         };
-        let mut maps = self.lora.lock();
+        if event.block_hashes.is_empty() || tiers.is_empty() {
+            return;
+        }
+        let mut lora = self.lora.lock();
+        lora.epoch = lora.epoch.wrapping_add(1);
         let stores =
-            maps.entry(worker.clone())
+            lora.maps
+                .entry(worker.clone())
                 .or_default()
                 .store(sgl_kv_indexer::lora::LoraStore {
                     hashes: event.block_hashes.clone(),
@@ -1492,10 +1506,29 @@ impl HashTree {
     }
 
     pub fn remove_event(&self, worker: &KvWorkerId, hashes: &[i64], tiers: Tiers) {
-        let mut maps = self.lora.lock();
-        if let Some(map) = maps.get_mut(worker) {
+        if hashes.is_empty() || tiers.is_empty() {
+            return;
+        }
+        let mut lora = self.lora.lock();
+        if let Some(map) = lora.maps.get_mut(worker) {
+            // Group by lost tier bitmask (4 tier bits => 0..16) so a single
+            // remove_event does at most one remove_tiered fan-out per bitmask.
+            let mut by_bits: [Vec<i64>; 16] = Default::default();
+            let mut any_removed = false;
             for (hash, bits) in map.remove(hashes, tiers.bits()) {
-                self.remove_tiered(worker, &[hash], Tiers::from_bits(bits));
+                let idx = (bits & 0x0f) as usize;
+                if idx != 0 {
+                    by_bits[idx].push(hash);
+                    any_removed = true;
+                }
+            }
+            if any_removed {
+                const _: () = assert!(Tiers::ALL.bits() < 16);
+                for (bits, group) in by_bits.iter().enumerate().skip(1) {
+                    if !group.is_empty() {
+                        self.remove_tiered(worker, group, Tiers::from_bits(bits as u8));
+                    }
+                }
             }
         } else {
             self.remove_tiered(worker, hashes, tiers);
@@ -1503,9 +1536,15 @@ impl HashTree {
     }
 
     pub(super) fn restore_lora(&self, maps: &[(KvWorkerId, Vec<sgl_kv_indexer::lora::LoraBlock>)]) {
+        if !maps.iter().any(|(_, blocks)| !blocks.is_empty()) {
+            return;
+        }
         let mut lora = self.lora.lock();
+        lora.epoch = lora.epoch.wrapping_add(1);
         for (worker, blocks) in maps {
-            lora.entry(worker.clone()).or_default().restore(blocks);
+            if !blocks.is_empty() {
+                lora.maps.entry(worker.clone()).or_default().restore(blocks);
+            }
         }
     }
 
@@ -1589,7 +1628,7 @@ impl HashTree {
     /// clearing any rank drops the whole worker's.
     pub fn clear_worker(&self, worker: &KvWorkerId) {
         let mut lora = self.lora.lock();
-        lora.remove(worker);
+        lora.maps.remove(worker);
         let _writer = self.writer.lock();
         for shard in &self.shards {
             shard.write().clear_worker(worker);
